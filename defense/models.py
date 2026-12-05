@@ -67,6 +67,7 @@ class Student(models.Model):
     ]
 
     session = models.ForeignKey(Session, on_delete=models.CASCADE, related_name='students')
+    id_student = models.CharField(max_length=50, blank=True, default='')
     time = models.CharField(max_length=20, blank=True)
     surname = models.CharField(max_length=100)
     given_names = models.CharField(max_length=200)
@@ -79,6 +80,7 @@ class Student(models.Model):
     supervisor_1_institution = models.CharField(max_length=200, blank=True)
     supervisor_2_name        = models.CharField(max_length=200, blank=True)
     supervisor_2_email       = models.CharField(max_length=200, blank=True)
+    supervisor_2_institution = models.CharField(max_length=200, blank=True)
 
     jury_president_name        = models.CharField(max_length=200, blank=True)
     jury_president_email       = models.CharField(max_length=200, blank=True)
@@ -200,6 +202,9 @@ class Evaluation(models.Model):
     submitted_at        = models.DateTimeField(auto_now_add=True)
     # Browser session that submitted this evaluation - used to restrict edits
     submitted_by_session = models.CharField(max_length=64, blank=True)
+    # Secret per-response edit link token (Google Forms "Edit response" model):
+    # lets the evaluator resume/edit their own response from any device.
+    edit_token = models.CharField(max_length=64, blank=True, default='')
 
     def total_score_raw(self):
         """Total score - meaning depends on role: /50 for supervisor, /100 for examiner/president."""

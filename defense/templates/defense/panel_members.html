@@ -125,6 +125,121 @@
     Each evaluator clicks their own block &bull; Submissions are independent
 </p>
 
+{# Coordinator-only: one direct link per member, to send them individually. #}
+{% if can_end and member_links %}
+<div class="card" style="margin-top:1.5rem; background:#fff; border:1px solid #eee; border-radius:12px; padding:1.2rem 1.4rem;">
+    <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:0.4rem; margin-bottom:0.8rem;">
+        <div style="font-weight:700; color:var(--aims-red); font-size:1.05rem;">Direct link for each member</div>
+        <div style="font-size:0.72rem; color:#999; font-style:italic;">Send each person their own link &mdash; it opens straight on their form</div>
+    </div>
+    <div style="display:flex; flex-direction:column; gap:0.5rem;">
+        {% for m in member_links %}
+        <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap; padding:0.5rem 0; border-bottom:1px solid #f4f4f4;">
+            <div style="min-width:180px; font-weight:600; font-size:0.88rem;">
+                {{ m.label }}
+                {% if m.submitted %}<span style="color:#1a8f3c; font-size:0.72rem; font-weight:700;">&#10003; submitted</span>{% endif %}
+            </div>
+            <input type="text" readonly value="{{ m.url }}"
+                   style="flex:1; min-width:200px; padding:0.4rem 0.6rem; border:1px solid #ddd; border-radius:6px; font-size:0.75rem; color:#555; background:#fafafa;"
+                   onclick="this.select()">
+            <button type="button" onclick="copyMemberUrl(this, '{{ m.url }}')"
+                    style="padding:0.35rem 0.9rem; background:var(--aims-red); color:white; border:none; border-radius:6px; font-size:0.78rem; font-weight:600; cursor:pointer;">Copy</button>
+        </div>
+        {% endfor %}
+    </div>
+    <script>
+    function copyMemberUrl(btn, url) {
+        if (navigator.clipboard) { navigator.clipboard.writeText(url); }
+        else { var t=document.createElement('textarea'); t.value=url; document.body.appendChild(t); t.select(); document.execCommand('copy'); document.body.removeChild(t); }
+        var old=btn.textContent; btn.textContent='Copied!'; setTimeout(function(){ btn.textContent=old; }, 1500);
+    }
+    </script>
+</div>
+{% endif %}
+
+{# Grades are coordinator-only, like the Responses tab of a Google Form. #}
+{% if can_end and evaluations %}
+<div class="card" style="margin-top:1.5rem; background:#fff; border:1px solid #eee; border-radius:12px; padding:1.2rem 1.4rem;">
+    <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:0.4rem; margin-bottom:0.8rem;">
+        <div style="font-weight:700; color:var(--aims-red); font-size:1.05rem;">
+            Grades submitted so far
+        </div>
+        <div style="font-size:0.72rem; color:#999; font-style:italic;">
+            Visible only to you (coordinator) &mdash; evaluators cannot see this
+        </div>
+    </div>
+    <div style="overflow-x:auto;">
+    <table style="width:100%; border-collapse:collapse; font-size:0.9rem;">
+        <thead>
+            <tr style="text-align:left; border-bottom:2px solid #eee; color:#777;">
+                <th style="padding:0.5rem 0.6rem;">Evaluator</th>
+                <th style="padding:0.5rem 0.6rem;">Role</th>
+                <th style="padding:0.5rem 0.6rem; text-align:right;">Score</th>
+                <th style="padding:0.5rem 0.6rem;">Grade</th>
+                <th style="padding:0.5rem 0.6rem;">Edit link</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for ev in evaluations %}
+            <tr style="border-bottom:1px solid #f2f2f2;">
+                <td style="padding:0.5rem 0.6rem; font-weight:600;">{{ ev.evaluator_name }}</td>
+                <td style="padding:0.5rem 0.6rem;">{{ ev.get_role_display }}</td>
+                <td style="padding:0.5rem 0.6rem; text-align:right; font-weight:700;">{{ ev.total_score_raw }}/{{ ev.total_score_max }}</td>
+                <td style="padding:0.5rem 0.6rem;">{{ ev.grade_label }}</td>
+                <td style="padding:0.5rem 0.6rem;">
+                    {% if ev.edit_url %}
+                    <button type="button" onclick="copyEditUrl(this, '{{ ev.edit_url }}')"
+                            style="padding:0.25rem 0.7rem; background:#e3f2fd; color:#1565c0; border:none; border-radius:6px; font-size:0.75rem; font-weight:600; cursor:pointer;">
+                        Copy
+                    </button>
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    </div>
+    <div style="font-size:0.7rem; color:#aaa; margin-top:0.4rem;">
+        "Copy" gives that evaluator's personal edit link &mdash; send it to them if they need
+        to modify their response from another device (valid while the defense is ongoing).
+    </div>
+    <script>
+    function copyEditUrl(btn, url) {
+        if (navigator.clipboard) { navigator.clipboard.writeText(url); }
+        else {
+            var t = document.createElement('textarea');
+            t.value = url; document.body.appendChild(t);
+            t.select(); document.execCommand('copy'); document.body.removeChild(t);
+        }
+        var old = btn.textContent; btn.textContent = 'Copied!';
+        setTimeout(function(){ btn.textContent = old; }, 1500);
+    }
+    </script>
+
+    {% if scores %}
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.6rem; margin-top:1.1rem; padding-top:1rem; border-top:2px solid #eee;">
+        <div>
+            <div style="font-size:0.95rem; font-weight:700;">Final Grade</div>
+            <div style="font-size:0.72rem; color:#999;">
+                40% Supervisor avg + 60% Examiners &amp; Jury President avg &middot; provisional until all forms are in
+            </div>
+        </div>
+        <div style="text-align:right;">
+            {% if scores.final_complete %}
+            <div style="font-size:1.8rem; font-weight:800; color:var(--aims-red); line-height:1;">{{ scores.final_score }}<span style="font-size:1rem; color:#999;">/100</span></div>
+            <div style="font-size:0.9rem; font-weight:700; color:var(--green,#1a8f3c);">{{ scores.final_grade }}</div>
+            {% else %}
+            <div style="font-size:1.1rem; font-weight:700; color:#999; line-height:1.2;">Pending</div>
+            <div style="font-size:0.72rem; color:#b8860b; max-width:220px;">
+                Waiting for {% if not scores.has_sup %}supervisor{% endif %}{% if not scores.has_sup and not scores.has_exam %} &amp; {% endif %}{% if not scores.has_exam %}examiner / jury president{% endif %} evaluation(s)
+            </div>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endif %}
+
 {# ── End Defense button - only for the person who started ─── #}
 <div class="end-section">
     {% if can_end %}

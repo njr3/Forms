@@ -1,15 +1,27 @@
 from django.shortcuts import render, redirect, get_object_or_404
-from django.http import HttpResponse
+from django.conf import settings
+from django.http import HttpResponse, FileResponse, Http404
 from django.utils import timezone
 from django.contrib import messages
-import secrets, io, json
+import secrets, io, json, re
+from datetime import date as _date
 
 from .models import SitePassword, Session, Student, Evaluation
+
+
+def _schedule_key(student):
+    """Sort key for the room schedule: by defense date (undated last),
+    then by the numeric hour parsed from the free-text time field
+    ('9h' must come before '16h', not after it as string sort would do)."""
+    d = student.defense_date
+    m = re.search(r'\d+', student.time or '')
+    hour = int(m.group()) if m else 99
+    return (0, d, hour, student.time or '') if d else (1, _date.max, hour, student.time or '')
 from .utils import (
     import_excel_students, generate_pv_docx, generate_pv_pdf, calc_scores,
     SUPERVISOR_QUESTIONS, EXAMINER_QUESTIONS, PRESENTATION_BLOCK,
     OVERALL_QUESTION, EVALUATION_ROLES, generate_detail_pdf,
-    get_evaluation_detail_rows,
+    get_evaluation_detail_rows, build_import_template,
 )
 
 
@@ -74,15 +86,38 @@ def session_rooms(request, session_id):
     })
 
 
+def _absolute_uri(request, path):
+    """Absolute URL for links shared outside the app. Behind the Cloudflare/
+    Caddy proxy Django sees plain http, so force https in production."""
+    url = request.build_absolute_uri(path)
+    if not settings.DEBUG and url.startswith('http://'):
+        url = 'https://' + url[len('http://'):]
+    return url
+
+
 @require_auth
 def room_students(request, session_id, room_number):
+    from django.urls import reverse
     session = get_object_or_404(Session, pk=session_id)
-    students = Student.objects.filter(session=session, room=room_number).order_by('time')
+    students = sorted(
+        Student.objects.filter(session=session, room=room_number),
+        key=_schedule_key,
+    )
+
+    # Shareable links are built server-side (the old template-side string
+    # concatenation silently produced an empty URL).
+    pub_url = _absolute_uri(request, reverse('room_public', args=[session.id, room_number]))
+    for s in students:
+        s.defense_url = (
+            _absolute_uri(request, reverse('defense_entry', args=[s.start_link_token]))
+            if s.start_link_token else ''
+        )
 
     return render(request, 'defense/room_students.html', {
         'session': session,
         'room_number': room_number,
         'students': students,
+        'pub_url': pub_url,
     })
 
 
@@ -104,25 +139,81 @@ def start_defense(request, student_id):
 
 @require_auth
 def end_defense(request, student_id):
-    """End a defense - only the person who started it (or admin) can do this."""
+    """End a defense from the (password-protected) room page.
+    Any authenticated coordinator can do this, so the defense is never
+    stuck if the person who started it is unavailable. The End button on
+    the PUBLIC panel page remains restricted to the starter."""
     student = get_object_or_404(Student, pk=student_id)
-    # Allow if: same session started it, OR Django admin (staff)
-    can_end = (
-        request.session.session_key == student.started_by_session
-        or request.user.is_staff
-    )
-    if not can_end:
-        messages.error(request, "Only the person who started this defense can end it.")
-        return redirect('room_students',
-                        session_id=student.session_id,
-                        room_number=student.room)
     if student.defense_status == 'ongoing':
         student.defense_status = 'done'
         student.ended_at = timezone.now()
         student.save()
+        messages.success(request, f"Defense for {student.full_name()} marked as done.")
     return redirect('room_students',
                     session_id=student.session_id,
                     room_number=student.room)
+
+
+@require_auth
+def reopen_defense(request, student_id):
+    """Undo an accidental 'End Defense': put the defense back to ongoing.
+    Any authenticated coordinator can do this (the starter may not be
+    available). The token and all evaluations are kept, so the panel link
+    and the evaluators' personal edit links work again immediately."""
+    student = get_object_or_404(Student, pk=student_id)
+    if student.defense_status == 'done':
+        student.defense_status = 'ongoing'
+        student.ended_at = None
+        student.save()
+        messages.success(
+            request,
+            f"Defense for {student.full_name()} reopened - evaluators can submit and edit again."
+        )
+    return redirect('room_students',
+                    session_id=student.session_id,
+                    room_number=student.room)
+
+
+@require_auth
+def download_annotated(request, eval_id):
+    """Download the annotated thesis PDF an evaluator attached to their
+    evaluation (coordinator side; media/ URLs are not linked directly)."""
+    import os as _os
+    evaluation = get_object_or_404(Evaluation, pk=eval_id)
+    if not evaluation.annotated_document:
+        raise Http404
+    return FileResponse(
+        evaluation.annotated_document.open('rb'),
+        as_attachment=True,
+        filename=_os.path.basename(evaluation.annotated_document.name),
+    )
+
+
+@require_auth
+def download_template(request):
+    """Download a blank Excel import template with all required columns."""
+    buf = build_import_template()
+    resp = HttpResponse(
+        buf.read(),
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    resp['Content-Disposition'] = 'attachment; filename="thesis_defense_import_template.xlsx"'
+    return resp
+
+
+@require_auth
+def download_sample(request):
+    """Download a filled sample Excel (with 10-char alphanumeric IDStudent values)."""
+    import os
+    path = os.path.join(settings.BASE_DIR, 'defense', 'sample_data', 'test_with_idstudent.xlsx')
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    resp = HttpResponse(
+        data,
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    resp['Content-Disposition'] = 'attachment; filename="sample_students_with_idstudent.xlsx"'
+    return resp
 
 
 @require_auth
@@ -143,16 +234,21 @@ def import_excel(request, session_id):
 
 def room_public(request, session_id, room_number):
     """
-    Public room page, fixed predictable URL e.g. /sessions/1/room/1/public/
-    Accessible to anyone with the link - no token required.
-    Shows all ONGOING defenses in this room as clickable cards
-    (thesis title + Enter button leading to the panel/evaluation forms).
+    Fixed per-room link shared with the jury. It behaves as a DIRECT link:
+    it redirects straight to the panel of the defense currently in progress
+    in this room (no intermediate listing page). If none is ongoing, it
+    shows a short 'no defense in progress' message.
     """
     session = get_object_or_404(Session, pk=session_id)
-    students = Student.objects.filter(
-        session=session, room=room_number,
-        defense_status='ongoing'
-    ).order_by('time')
+    students = sorted(
+        Student.objects.filter(
+            session=session, room=room_number, defense_status='ongoing'
+        ),
+        key=_schedule_key,
+    )
+    if students:
+        # Straight to the current defense's panel.
+        return redirect('panel_members', token=students[0].start_link_token)
 
     return render(request, 'defense/room_public.html', {
         'session': session,
@@ -169,12 +265,13 @@ def room_public_legacy(request, session_id, room_number, room_token):
 # ─── Per-student defense flow (public, token-gated) ──────────────────────────
 
 def defense_entry(request, token):
-    """Entry page for a single student defense - shown to evaluators."""
+    """The per-defense link goes straight to the panel (skip the extra
+    'Enter Evaluation' landing page). The panel already shows the thesis
+    context and handles the closed-defense case."""
     student = get_object_or_404(Student, start_link_token=token)
     if student.defense_status != 'ongoing':
         return render(request, 'defense/defense_closed.html', {'student': student})
-    return render(request, 'defense/defense_entry.html',
-                  {'student': student, 'token': token})
+    return redirect('panel_members', token=token)
 
 
 def panel_members(request, token):
@@ -183,29 +280,54 @@ def panel_members(request, token):
     if student.defense_status != 'ongoing':
         return render(request, 'defense/defense_closed.html', {'student': student})
     members = student.get_panel_members()
-    submitted_names = list(
-        Evaluation.objects.filter(student=student)
-                          .values_list('evaluator_name', flat=True)
-    )
-    # Is this the person who started? They can end it.
+    all_evaluations = list(Evaluation.objects.filter(student=student).order_by('role', 'evaluator_name'))
+    submitted_names = [e.evaluator_name for e in all_evaluations]
+    # Coordinator = the session that started the defense, anyone logged into
+    # the platform (the starter may be unavailable), or Django staff.
     can_end = (
         request.session.session_key == student.started_by_session
+        or request.session.get('authenticated')
         or request.user.is_staff
     )
+    # Google Forms model: respondents never see each other's answers.
+    # Only the coordinator (the session that started the defense, or staff)
+    # gets the per-evaluator grades and the provisional final grade.
+    evaluations = all_evaluations if can_end else []
+    scores = calc_scores(student, all_evaluations) if (can_end and all_evaluations) else None
+    member_links = []
+    if can_end:
+        from django.urls import reverse
+        # Attach each response's personal edit link so the coordinator can
+        # resend it to an evaluator who wants to resume from another device.
+        for ev in evaluations:
+            ev.edit_url = _build_edit_url(request, token, ev)
+        # Direct per-member link -> goes straight to that member's own form,
+        # so the coordinator can send each jury member their own link.
+        for i, m in enumerate(members):
+            member_links.append({
+                'name': m['name'],
+                'label': m['label'],
+                'submitted': m['name'] in submitted_names,
+                'url': _absolute_uri(request, reverse('evaluation_form', args=[token, i])),
+            })
     return render(request, 'defense/panel_members.html', {
         'student': student,
         'members': members,
         'token': token,
         'submitted_names': submitted_names,
+        'evaluations': evaluations,
+        'scores': scores,
         'can_end': can_end,
+        'member_links': member_links,
     })
 
 
 def end_defense_from_panel(request, token):
-    """End a defense from the panel page (starter's button)."""
+    """End a defense from the panel page (coordinator's button)."""
     student = get_object_or_404(Student, start_link_token=token)
     can_end = (
         request.session.session_key == student.started_by_session
+        or request.session.get('authenticated')
         or request.user.is_staff
     )
     if not can_end:
@@ -234,11 +356,18 @@ def evaluation_form(request, token, member_index):
         student=student, evaluator_name=member['name']
     ).first()
 
-    # Lock editing to the original submitter's browser session (admin/staff bypass)
+    # Lock editing to the original submitter's browser session (admin/staff bypass).
+    # A valid personal edit link (Google Forms "Edit response" model) also unlocks:
+    # visiting /defense/<token>/continue/<edit_token>/ stores the token in the
+    # visitor's session, allowing them to resume from any device.
     if existing and existing.submitted_by_session:
         is_owner = request.session.session_key == existing.submitted_by_session
         is_admin = request.user.is_staff
-        if not is_owner and not is_admin:
+        has_edit_token = bool(
+            existing.edit_token
+            and request.session.get('edit_tokens', {}).get(str(existing.id)) == existing.edit_token
+        )
+        if not is_owner and not is_admin and not has_edit_token:
             return render(request, 'defense/evaluation_locked.html', {
                 'student': student,
                 'member': member,
@@ -281,6 +410,8 @@ def evaluation_form(request, token, member_index):
 
         eval_obj.additional_info = request.POST.get('additional_info', '')
         eval_obj.submitted_by_session = request.session.session_key
+        if not eval_obj.edit_token:
+            eval_obj.edit_token = secrets.token_urlsafe(24)
         if 'annotated_document' in request.FILES:
             eval_obj.annotated_document = request.FILES['annotated_document']
         eval_obj.save()
@@ -309,9 +440,61 @@ def evaluation_form(request, token, member_index):
     return render(request, 'defense/evaluation_form.html', context)
 
 
-def evaluation_result(request, token, eval_id):
-    evaluation = get_object_or_404(Evaluation, pk=eval_id)
+def evaluation_edit_link(request, token, edit_token):
+    """Personal edit link (Google Forms "Edit response"): whoever holds the
+    secret link can resume/edit that one response from any device.
+    Grants access by storing the token in the visitor's session, then sends
+    them to their pre-filled form."""
     student = get_object_or_404(Student, start_link_token=token)
+    evaluation = get_object_or_404(Evaluation, student=student, edit_token=edit_token)
+    if student.defense_status != 'ongoing':
+        return render(request, 'defense/defense_closed.html', {'student': student})
+
+    if not request.session.session_key:
+        request.session.save()
+    tokens = request.session.get('edit_tokens', {})
+    tokens[str(evaluation.id)] = evaluation.edit_token
+    request.session['edit_tokens'] = tokens
+
+    members = student.get_panel_members()
+    member_index = 0
+    for i, m in enumerate(members):
+        if m['name'] == evaluation.evaluator_name:
+            member_index = i
+            break
+    return redirect('evaluation_form', token=token, member_index=member_index)
+
+
+def _build_edit_url(request, token, evaluation):
+    from django.urls import reverse
+    if not evaluation.edit_token:
+        return None
+    return _absolute_uri(
+        request,
+        reverse('evaluation_edit_link', args=[token, evaluation.edit_token])
+    )
+
+
+def evaluation_result(request, token, eval_id):
+    student = get_object_or_404(Student, start_link_token=token)
+    # Scope the evaluation to THIS student so an eval_id from another
+    # defense can never be read through this token.
+    evaluation = get_object_or_404(Evaluation, pk=eval_id, student=student)
+
+    # Google Forms model: a respondent only ever sees their own response.
+    # Coordinator = starter session, anyone logged into the platform, or staff.
+    is_coordinator = (
+        request.session.session_key == student.started_by_session
+        or request.session.get('authenticated')
+        or request.user.is_staff
+    )
+    is_owner = (
+        not evaluation.submitted_by_session  # legacy rows without a session
+        or request.session.session_key == evaluation.submitted_by_session
+    )
+    if not is_owner and not is_coordinator:
+        return redirect('panel_members', token=token)
+
     members = student.get_panel_members()
     member_index = 0
     for i, m in enumerate(members):
@@ -319,26 +502,32 @@ def evaluation_result(request, token, eval_id):
             member_index = i
             break
 
-    all_evaluations = Evaluation.objects.filter(student=student).order_by('role', 'evaluator_name')
-
-    # Build a lookup so the template can show an "Edit" link for any row,
-    # mapping each evaluation back to its panel member index.
-    name_to_index = {m['name']: i for i, m in enumerate(members)}
+    # The scoreboard of all marks and the aggregated final grade are
+    # owner-only information (like the "Responses" tab in Google Forms).
     eval_rows = []
-    for ev in all_evaluations:
-        eval_rows.append({
-            'evaluation': ev,
-            'member_index': name_to_index.get(ev.evaluator_name),
-            'is_current': ev.id == evaluation.id,
-        })
-
     final_grade_info = None
-    if all_evaluations.exists():
-        scores = calc_scores(student, list(all_evaluations))
-        final_grade_info = {
-            'final_score': scores['final_score'],
-            'final_label': scores['final_grade'],
-        }
+    if is_coordinator:
+        all_evaluations = Evaluation.objects.filter(student=student).order_by('role', 'evaluator_name')
+        name_to_index = {m['name']: i for i, m in enumerate(members)}
+        for ev in all_evaluations:
+            eval_rows.append({
+                'evaluation': ev,
+                'member_index': name_to_index.get(ev.evaluator_name),
+                'is_current': ev.id == evaluation.id,
+            })
+        if all_evaluations.exists():
+            scores = calc_scores(student, list(all_evaluations))
+            final_grade_info = {
+                'final_score': scores['final_score'],
+                'final_label': scores['final_grade'],
+                'complete': scores['final_complete'],
+                'has_sup': scores['has_sup'],
+                'has_exam': scores['has_exam'],
+            }
+
+    # Personal edit link (shown to the response owner and to the coordinator
+    # so they can resend it to an evaluator who switched devices).
+    edit_url = _build_edit_url(request, token, evaluation) if (is_owner or is_coordinator) else None
 
     return render(request, 'defense/evaluation_result.html', {
         'evaluation': evaluation,
@@ -347,6 +536,8 @@ def evaluation_result(request, token, eval_id):
         'member_index': member_index,
         'eval_rows': eval_rows,
         'final_grade_info': final_grade_info,
+        'is_coordinator': is_coordinator,
+        'edit_url': edit_url,
     })
 
 
@@ -376,10 +567,14 @@ def pv_overview(request, student_id):
         'evaluations': evaluations,
         'supervisor_evals': supervisor_evals,
         'examiner_evals': examiner_evals,
-        'sup_avg': round(sup_avg, 1),
-        'exam_avg': round(exam_avg, 1),
-        'final_score': round(final, 1),
+        'sup_avg': round(sup_avg, 2),
+        'exam_avg': round(exam_avg, 2),
+        'final_score': round(final, 2),
         'final_grade': grade_label(final),
+        # Final grade only meaningful once both sides submitted.
+        'final_complete': bool(sup_scores) and bool(exam_scores),
+        'has_sup': bool(sup_scores),
+        'has_exam': bool(exam_scores),
     })
 
 
@@ -465,6 +660,9 @@ def student_detail(request, student_id):
         final_grade_info = {
             'final_score': scores['final_score'],
             'final_label': scores['final_grade'],
+            'complete': scores['final_complete'],
+            'has_sup': scores['has_sup'],
+            'has_exam': scores['has_exam'],
         }
 
     return render(request, 'defense/student_detail.html', {
